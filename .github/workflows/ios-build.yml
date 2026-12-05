@@ -1,0 +1,162 @@
+# 慧行 CI（公开仓，只放流水线；源码在私有仓 yonghuxieyi/huixing，
+# 编译时用只读部署钥匙拉取。2.40 安全迁移。）
+name: 慧行 App 云编译
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "私有仓分支或提交"
+        required: false
+        default: "main"
+
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - name: 拉私有仓源码
+        uses: actions/checkout@v4
+        with:
+          repository: yonghuxieyi/huixing
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.HX_DEPLOY_KEY }}
+
+      - name: 缓存高德 SDK zip
+        uses: actions/cache@v4
+        with:
+          path: |
+            AMapSDK/amap3d.zip
+            AMapSDK/amapfound.zip
+            AMapSDK/amap3d-legacy.zip
+          key: amap-sdk-zips-v11.3.300
+
+      - name: 取高德 SDK
+        run: python3 scripts/fetch_amap_sdk.py
+
+      - name: 恢复 App 图标
+        run: python3 scripts/gen_appicon.py
+
+      - name: 生成 GaodeConfig.plist（从 Secret，不进仓库）
+        env:
+          GAODE_IOS_SDK_KEY: ${{ secrets.GAODE_IOS_SDK_KEY }}
+        run: |
+          python3 - <<'EOF'
+          import os, plistlib
+          key = os.environ.get("GAODE_IOS_SDK_KEY", "")
+          if not key:
+              raise SystemExit("GAODE_IOS_SDK_KEY 没设。")
+          data = {"GaodeIOSSDKKey": key}
+          with open("Huixing/Huixing/Resources/GaodeConfig.plist", "wb") as f:
+              plistlib.dump(data, f)
+          print("GaodeConfig.plist 已生成（Key 不打印）。")
+          EOF
+
+      - name: 确保 iPhone 16 模拟器存在
+        run: |
+          xcrun simctl list devices available || true
+          if ! xcrun simctl list devices available | grep -q "iPhone 16"; then
+            echo "没找到 iPhone 16 模拟器，新建一个"
+            xcrun simctl create "iPhone 16" "com.apple.CoreSimulator.SimDeviceType.iPhone-16"
+          fi
+          xcrun simctl list devices available | grep "iPhone 16" || true
+
+      - name: 跑单元测试
+        run: |
+          xcodebuild test \
+            -project Huixing/Huixing.xcodeproj \
+            -scheme Huixing \
+            -destination 'platform=iOS Simulator,name=iPhone 16,arch=x86_64' \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: 测试失败时上传崩溃日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-crash-logs
+          path: |
+            ~/Library/Logs/DiagnosticReports
+            /Users/runner/Library/Developer/Xcode/DerivedData/Huixing-*/Logs/Test
+          if-no-files-found: ignore
+
+  build:
+    needs: test
+    runs-on: macos-26
+    steps:
+      - name: 拉私有仓源码
+        uses: actions/checkout@v4
+        with:
+          repository: yonghuxieyi/huixing
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.HX_DEPLOY_KEY }}
+
+      - name: 缓存高德 SDK zip
+        uses: actions/cache@v4
+        with:
+          path: |
+            AMapSDK/amap3d.zip
+            AMapSDK/amapfound.zip
+            AMapSDK/amap3d-legacy.zip
+          key: amap-sdk-zips-v11.3.300
+
+      - name: 取高德 SDK
+        run: python3 scripts/fetch_amap_sdk.py
+
+      - name: 恢复 App 图标
+        run: python3 scripts/gen_appicon.py
+
+      - name: 生成 GaodeConfig.plist（从 Secret，不进仓库）
+        env:
+          GAODE_IOS_SDK_KEY: ${{ secrets.GAODE_IOS_SDK_KEY }}
+        run: |
+          python3 - <<'EOF'
+          import os, plistlib
+          key = os.environ.get("GAODE_IOS_SDK_KEY", "")
+          if not key:
+              raise SystemExit("GAODE_IOS_SDK_KEY 没设。")
+          data = {"GaodeIOSSDKKey": key}
+          with open("Huixing/Huixing/Resources/GaodeConfig.plist", "wb") as f:
+              plistlib.dump(data, f)
+          print("GaodeConfig.plist 已生成（Key 不打印）。")
+          EOF
+
+      - name: 编译归档（不签名）
+        run: |
+          xcodebuild \
+            -project Huixing/Huixing.xcodeproj \
+            -scheme Huixing \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/Huixing.xcarchive \
+            archive \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: 打包 .ipa（未签名）
+        run: |
+          mkdir -p Payload
+          cp -r build/Huixing.xcarchive/Products/Applications/Huixing.app Payload/
+          zip -r Huixing-unsigned.ipa Payload
+          ls -lh Huixing-unsigned.ipa
+
+      - name: 上传 .ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: Huixing-unsigned
+          path: Huixing-unsigned.ipa
+          if-no-files-found: error
+
+      - name: 打包 .dSYM
+        run: |
+          ls -lh build/Huixing.xcarchive/dSYMs/
+          if [ ! -d "build/Huixing.xcarchive/dSYMs/Huixing.app.dSYM" ]; then
+            echo "没找到 Huixing.app.dSYM"
+            exit 1
+          fi
+          (cd build/Huixing.xcarchive/dSYMs && zip -r -q "$GITHUB_WORKSPACE/Huixing-dSYM.zip" Huixing.app.dSYM)
+          ls -lh Huixing-dSYM.zip
+
+      - name: 上传 .dSYM
+        uses: actions/upload-artifact@v4
+        with:
+          name: Huixing-dSYM
+          path: Huixing-dSYM.zip
+          if-no-files-found: error
