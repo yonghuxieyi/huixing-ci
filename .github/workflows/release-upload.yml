@@ -1,0 +1,39 @@
+name: release-upload
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "CI run id to take the Huixing-unsigned artifact from"
+        required: true
+      tag:
+        description: "Release tag to upload the .ipa asset to"
+        required: true
+permissions:
+  contents: write
+  actions: read
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉私有仓源码（取签名引擎数据）
+        uses: actions/checkout@v4
+        with:
+          repository: yonghuxieyi/huixing
+          ssh-key: ${{ secrets.HX_DEPLOY_KEY }}
+      - name: Download artifact from CI run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" -n Huixing-unsigned -D artifact
+          ls -la artifact
+      - name: Upload .ipa to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag }}"
+          NAME="慧行-${TAG#v}.ipa"
+          mv artifact/Huixing-unsigned.ipa "$NAME"
+          gh release upload "$TAG" "$NAME" -R "${{ github.repository }}" --clobber
+          cp Huixing/HuixingTests/engine.hxdata "Huixing-EngineData-20261205.hxdata"
+          gh release upload "$TAG" "Huixing-EngineData-20261205.hxdata" -R "${{ github.repository }}" --clobber
+          gh release view "$TAG" -R "${{ github.repository }}" --json assets
